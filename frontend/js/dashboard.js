@@ -72,7 +72,12 @@
   document.getElementById("apiDocsBtn").addEventListener("click", () => {
     window.open(`${BASE_URL}/api-docs`, "_blank", "noopener");
   });
-  document.getElementById("logoutBtn").addEventListener("click", () => {
+  document.getElementById("logoutBtn").addEventListener("click", async () => {
+    try {
+      await apiFetch("/logout", { method: "POST", auth: true });
+    } catch {
+      // Clear local session even if server is unreachable
+    }
     clearSession();
     window.location.href = "login.html";
   });
@@ -149,9 +154,9 @@
         let primaryActionHtml = "";
         if (isPeer) {
           if (isOwner) {
-            primaryActionHtml = `<div class="borrowed-tag">Your Exchange Listing</div>`;
+            primaryActionHtml = `<div class="borrowed-tag">Your Peer-Lending Listing</div>`;
           } else if (isAvailable) {
-            primaryActionHtml = `<button class="btn-exchange" data-action="request-exchange" data-id="${escapeHtml(id)}">Request Exchange</button>`;
+            primaryActionHtml = `<button class="btn-exchange" data-action="request-exchange" data-id="${escapeHtml(id)}">Request to Borrow</button>`;
           } else {
             primaryActionHtml = `<button class="btn-exchange" disabled>Unavailable</button>`;
           }
@@ -474,7 +479,8 @@
           <div class="borrow-title">${escapeHtml(r.bookTitle)}</div>
           <div class="borrow-dates">
             <span>Created: ${new Date(r.createdAt).toLocaleDateString()}</span>
-            ${r.status === "notified" ? `<span><b>A copy is now available to borrow!</b></span>` : ""}
+            ${r.status === "notified" ? `<span><b>Held for you until: ${r.holdExpiresAt ? new Date(r.holdExpiresAt).toLocaleString() : "limited time"}</b></span>` : ""}
+            ${r.status === "expired" ? `<span>Hold window expired before borrowing.</span>` : ""}
           </div>
         </div>
         <div class="borrow-footer">
@@ -517,7 +523,11 @@
   async function fetchExchanges() {
     const container = document.getElementById("exchangesGrid");
     const roleFilter = document.getElementById("exchangeRoleFilter").value;
-    const qs = roleFilter ? `?role=${encodeURIComponent(roleFilter)}` : "";
+    const statusFilter = document.getElementById("exchangeStatusFilter").value;
+    const params = new URLSearchParams();
+    if (roleFilter) params.set("role", roleFilter);
+    if (statusFilter) params.set("status", statusFilter);
+    const qs = params.toString() ? `?${params.toString()}` : "";
 
     const { ok, status, data } = await apiFetch(`/exchanges${qs}`, { auth: true });
     if (status === 401) return handleUnauthorized();
@@ -525,7 +535,7 @@
     container.innerHTML = "";
 
     if (list.length === 0) {
-      container.innerHTML = `<div class="empty-state">No peer exchange requests yet.</div>`;
+      container.innerHTML = `<div class="empty-state">No peer-lending requests found.</div>`;
       return;
     }
 
@@ -534,7 +544,9 @@
       const ownerId = ex.ownerId && typeof ex.ownerId === "object" ? String(ex.ownerId._id) : String(ex.ownerId);
       const isOwner = ownerId === currentUser.id;
       const ownerName = ex.ownerId && typeof ex.ownerId === "object" ? ex.ownerId.name : "Owner";
-      const reqName = ex.requesterId && typeof ex.requesterId === "object" ? ex.requesterId.name : "Requester";
+      const reqName = ex.requesterId && typeof ex.requesterId === "object" ? ex.requesterId.name : "Borrower";
+      const ownerEmail = ex.ownerId && typeof ex.ownerId === "object" && ex.ownerId.email ? ` (${escapeHtml(ex.ownerId.email)})` : "";
+      const reqEmail = ex.requesterId && typeof ex.requesterId === "object" && ex.requesterId.email ? ` (${escapeHtml(ex.requesterId.email)})` : "";
 
       const btns = [];
       if (ex.status === "requested") {
@@ -545,23 +557,33 @@
           btns.push(`<button class="btn btn-danger btn-sm" data-ex-action="cancel" data-id="${escapeHtml(id)}">Cancel</button>`);
         }
       } else if (ex.status === "accepted") {
-        if (isOwner) {
-          btns.push(`<button class="btn btn-primary btn-sm" data-ex-action="handover" data-id="${escapeHtml(id)}">Hand Over</button>`);
+        const myConfirmed = isOwner ? ex.handoverConfirmedByOwner : ex.handoverConfirmedByRequester;
+        if (!myConfirmed) {
+          btns.push(`<button class="btn btn-primary btn-sm" data-ex-action="handover" data-id="${escapeHtml(id)}">Confirm Handover</button>`);
+        } else {
+          btns.push(`<span class="section-meta">Awaiting other confirmation</span>`);
         }
         btns.push(`<button class="btn btn-danger btn-sm" data-ex-action="cancel" data-id="${escapeHtml(id)}">Cancel</button>`);
       } else if (ex.status === "handed_over") {
         btns.push(`<button class="btn-return btn-sm" data-ex-action="return" data-id="${escapeHtml(id)}">Mark Returned</button>`);
+        btns.push(`<button class="btn btn-danger btn-sm" data-ex-action="lost" data-id="${escapeHtml(id)}">Report Lost</button>`);
       }
 
+      const overdueHtml = ex.isOverdue
+        ? `<span class="fine-tag">⚠️ Overdue by ${ex.lateDays} day${ex.lateDays === 1 ? "" : "s"}</span>`
+        : "";
+
       const card = document.createElement("div");
-      card.className = "borrow-card";
+      card.className = `borrow-card${ex.isOverdue ? " overdue" : ""}`;
       card.innerHTML = `
         <div>
           <div class="borrow-title">${escapeHtml(ex.bookTitle)}</div>
           <div class="borrow-dates">
-            <span>Owner: <b>${escapeHtml(ownerName)}</b> · Requester: <b>${escapeHtml(reqName)}</b></span>
+            <span>Owner: <b>${escapeHtml(ownerName)}</b>${ownerEmail}</span>
+            <span>Borrower: <b>${escapeHtml(reqName)}</b>${reqEmail}</span>
             ${ex.message ? `<span>Note: "${escapeHtml(ex.message)}"</span>` : ""}
             ${ex.dueDate ? `<span>Due: <b>${new Date(ex.dueDate).toDateString()}</b></span>` : ""}
+            ${overdueHtml}
           </div>
         </div>
         <div class="borrow-footer">
@@ -574,9 +596,12 @@
   }
 
   document.getElementById("exchangeRoleFilter").addEventListener("change", fetchExchanges);
+  document.getElementById("exchangeStatusFilter").addEventListener("change", fetchExchanges);
   document.getElementById("exchangesGrid").addEventListener("click", (e) => {
     const btn = e.target.closest("button[data-ex-action]");
-    if (btn) exchangeTransition(btn.dataset.id, btn.dataset.exAction);
+    if (!btn) return;
+    if (btn.dataset.exAction === "lost" && !window.confirm("Report this book as permanently lost?")) return;
+    exchangeTransition(btn.dataset.id, btn.dataset.exAction);
   });
 
   /* ================= BOOK FORMS (ADMIN & PEER) ================= */

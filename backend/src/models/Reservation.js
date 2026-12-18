@@ -1,6 +1,6 @@
 const mongoose = require("mongoose");
 
-const RESERVATION_STATUSES = ["pending", "notified", "fulfilled", "cancelled"];
+const RESERVATION_STATUSES = ["pending", "notified", "fulfilled", "cancelled", "expired"];
 
 const reservationSchema = new mongoose.Schema({
   userId: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
@@ -13,8 +13,10 @@ const reservationSchema = new mongoose.Schema({
     required: true
   },
   notifiedAt: { type: Date },
+  holdExpiresAt: { type: Date },
   fulfilledAt: { type: Date },
-  cancelledAt: { type: Date }
+  cancelledAt: { type: Date },
+  expiredAt: { type: Date }
 }, { timestamps: true });
 
 // One active reservation (pending or notified) per user per book
@@ -28,6 +30,7 @@ reservationSchema.index(
 );
 
 reservationSchema.index({ bookId: 1, status: 1, createdAt: 1 });
+reservationSchema.index({ status: 1, holdExpiresAt: 1 });
 reservationSchema.index({ userId: 1, status: 1, createdAt: -1 });
 
 const Reservation = mongoose.model("Reservation", reservationSchema);

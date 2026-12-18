@@ -36,6 +36,19 @@ const LOAN_DURATION_DAYS = Number(process.env.LOAN_DURATION_DAYS) || 7;
 const MAX_ACTIVE_BORROWS = Number(process.env.MAX_ACTIVE_BORROWS) || 5;
 const MAX_RENEWALS = Number(process.env.MAX_RENEWALS) || 2;
 const FINE_PER_DAY = process.env.FINE_PER_DAY !== undefined ? Number(process.env.FINE_PER_DAY) : 5;
+const MAX_PEER_COPIES = Number(process.env.MAX_PEER_COPIES) || 3;
+const RESERVATION_HOLD_HOURS = Number(process.env.RESERVATION_HOLD_HOURS) || 48;
+
+// Reverse proxy trust configuration (required for accurate IP rate limiting behind proxies)
+function parseTrustProxy(val) {
+  if (val === undefined || val === "") return false;
+  const trimmed = String(val).trim().toLowerCase();
+  if (trimmed === "true") return true;
+  if (trimmed === "false") return false;
+  if (/^\d+$/.test(trimmed)) return Number(trimmed);
+  return val;
+}
+const TRUST_PROXY = parseTrustProxy(process.env.TRUST_PROXY);
 
 // Rate limit settings
 const AUTH_RATE_LIMIT_WINDOW_MS = Number(process.env.AUTH_RATE_LIMIT_WINDOW_MS) || 15 * 60 * 1000;
@@ -56,6 +69,9 @@ module.exports = {
   MAX_ACTIVE_BORROWS,
   MAX_RENEWALS,
   FINE_PER_DAY,
+  MAX_PEER_COPIES,
+  RESERVATION_HOLD_HOURS,
+  TRUST_PROXY,
   AUTH_RATE_LIMIT_WINDOW_MS,
   AUTH_RATE_LIMIT_MAX,
   API_RATE_LIMIT_WINDOW_MS,

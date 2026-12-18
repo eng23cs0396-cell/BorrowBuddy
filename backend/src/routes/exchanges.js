@@ -1,11 +1,11 @@
 const express = require("express");
 const Book = require("../models/Book");
 const ExchangeRequest = require("../models/ExchangeRequest");
-const { EXCHANGE_STATUSES, ACTIVE_EXCHANGE_STATUSES } = ExchangeRequest;
+const { EXCHANGE_STATUSES, ACTIVE_EXCHANGE_STATUSES, CONTACT_VISIBLE_STATUSES } = ExchangeRequest;
 const { LOAN_DURATION_DAYS } = require("../config/env");
 const { authenticate } = require("../middleware/auth");
 const { writeRateLimiter } = require("../middleware/rateLimit");
-const { ApiError, isValidObjectId, parsePagination } = require("../utils/validation");
+const { ApiError, isValidObjectId, parsePagination, computeLateDays } = require("../utils/validation");
 const { runInTransaction } = require("../utils/transactions");
 
 const router = express.Router();
@@ -17,7 +17,32 @@ function populateExchange(query) {
     .populate("bookId", "title author location totalCopies availableCopies bookType");
 }
 
-// POST /exchanges - Request a peer-owned book (state: -> requested)
+/**
+ * Strips participant emails unless the peer-lending request has been accepted
+ * (accepted, handed_over, or lost), and adds overdue tracking metadata.
+ */
+function sanitizeAndEnrichExchange(ex) {
+  const showContact = CONTACT_VISIBLE_STATUSES.includes(ex.status);
+  const sanitizeUser = (u) => {
+    if (!u || typeof u !== "object") return u;
+    return showContact ? { _id: u._id, name: u.name, email: u.email } : { _id: u._id, name: u.name };
+  };
+
+  const trackOverdue = ex.status === "handed_over" && ex.dueDate;
+  const lateDays = trackOverdue ? computeLateDays(ex.dueDate) : 0;
+
+  return {
+    ...ex,
+    ownerId: sanitizeUser(ex.ownerId),
+    requesterId: sanitizeUser(ex.requesterId),
+    isOverdue: lateDays > 0,
+    lateDays,
+    handoverConfirmedByOwner: Boolean(ex.ownerHandoverConfirmedAt),
+    handoverConfirmedByRequester: Boolean(ex.requesterHandoverConfirmedAt)
+  };
+}
+
+// POST /exchanges - Request a peer-owned book (peer lending, state: -> requested)
 router.post("/exchanges", authenticate, writeRateLimiter, async (req, res, next) => {
   try {
     const { bookId, message = "" } = req.body || {};
@@ -35,13 +60,13 @@ router.post("/exchanges", authenticate, writeRateLimiter, async (req, res, next)
     if (book.bookType !== "peer" || !book.ownerId) {
       return res.status(400).json({
         success: false,
-        message: "Exchanges are only available for peer-owned books. Use POST /borrow/:bookId for library books."
+        message: "Peer lending is only available for peer-owned books. Use POST /borrow/:bookId for library books."
       });
     }
     if (String(book.ownerId) === req.user.id) {
       return res.status(400).json({
         success: false,
-        message: "You cannot request an exchange for your own book."
+        message: "You cannot request your own book."
       });
     }
     if (book.availableCopies < 1) {
@@ -65,7 +90,7 @@ router.post("/exchanges", authenticate, writeRateLimiter, async (req, res, next)
       if (err.code === 11000) {
         return res.status(409).json({
           success: false,
-          message: "You already have an active exchange request for this book."
+          message: "You already have an active request for this book."
         });
       }
       throw err;
@@ -73,15 +98,15 @@ router.post("/exchanges", authenticate, writeRateLimiter, async (req, res, next)
 
     return res.status(201).json({
       success: true,
-      message: `Exchange requested for "${book.title}".`,
-      exchange
+      message: `Peer-lending request sent for "${book.title}".`,
+      exchange: sanitizeAndEnrichExchange(exchange.toObject())
     });
   } catch (err) {
     next(err);
   }
 });
 
-// GET /exchanges - List exchanges where user is owner or requester
+// GET /exchanges - List peer-lending requests where user is owner or requester
 router.get("/exchanges", authenticate, async (req, res, next) => {
   try {
     const { page, limit, skip } = parsePagination(req.query, { defaultLimit: 20, maxLimit: 50 });
@@ -97,19 +122,23 @@ router.get("/exchanges", authenticate, async (req, res, next) => {
       query.$or = [{ ownerId: req.user._id }, { requesterId: req.user._id }];
     }
 
-    if (statusFilter && EXCHANGE_STATUSES.includes(statusFilter)) {
-      query.status = statusFilter;
+    if (statusFilter === "overdue") {
+      query.status = "handed_over";
+      query.dueDate = { $lt: new Date() };
     } else if (statusFilter === "active") {
       query.status = { $in: ACTIVE_EXCHANGE_STATUSES };
+    } else if (statusFilter && EXCHANGE_STATUSES.includes(statusFilter)) {
+      query.status = statusFilter;
     }
 
-    const [totalExchanges, exchanges] = await Promise.all([
+    const [totalExchanges, rawExchanges] = await Promise.all([
       ExchangeRequest.countDocuments(query),
       populateExchange(
         ExchangeRequest.find(query).sort({ createdAt: -1 }).skip(skip).limit(limit)
       ).lean()
     ]);
 
+    const exchanges = rawExchanges.map(sanitizeAndEnrichExchange);
     const totalPages = Math.ceil(totalExchanges / limit) || 1;
 
     return res.json({
@@ -129,17 +158,17 @@ router.get("/exchanges", authenticate, async (req, res, next) => {
   }
 });
 
-// GET /exchanges/:id - View a single exchange request
+// GET /exchanges/:id - View a single peer-lending request (contact emails hidden unless accepted)
 router.get("/exchanges/:id", authenticate, async (req, res, next) => {
   try {
     const { id } = req.params;
     if (!isValidObjectId(id)) {
-      return res.status(400).json({ success: false, message: "Invalid exchange ID format." });
+      return res.status(400).json({ success: false, message: "Invalid request ID format." });
     }
 
     const exchange = await populateExchange(ExchangeRequest.findById(id)).lean();
     if (!exchange) {
-      return res.status(404).json({ success: false, message: "Exchange request not found." });
+      return res.status(404).json({ success: false, message: "Peer-lending request not found." });
     }
 
     const isOwner = String(exchange.ownerId?._id || exchange.ownerId) === req.user.id;
@@ -148,7 +177,7 @@ router.get("/exchanges/:id", authenticate, async (req, res, next) => {
       return res.status(403).json({ success: false, message: "Access denied." });
     }
 
-    return res.json({ success: true, exchange });
+    return res.json({ success: true, exchange: sanitizeAndEnrichExchange(exchange) });
   } catch (err) {
     next(err);
   }
@@ -158,7 +187,7 @@ router.get("/exchanges/:id", authenticate, async (req, res, next) => {
 router.post("/exchanges/:id/accept", authenticate, writeRateLimiter, async (req, res, next) => {
   const { id } = req.params;
   if (!isValidObjectId(id)) {
-    return res.status(400).json({ success: false, message: "Invalid exchange ID format." });
+    return res.status(400).json({ success: false, message: "Invalid request ID format." });
   }
 
   try {
@@ -166,17 +195,14 @@ router.post("/exchanges/:id/accept", authenticate, writeRateLimiter, async (req,
       const sessionOpts = session ? { session } : {};
 
       const snapshot = await ExchangeRequest.findById(id, null, sessionOpts).lean();
-      if (!snapshot) {
-        throw new ApiError(404, "Exchange request not found.");
-      }
+      if (!snapshot) throw new ApiError(404, "Peer-lending request not found.");
       if (String(snapshot.ownerId) !== req.user.id) {
-        throw new ApiError(403, "Only the book owner can accept this exchange request.");
+        throw new ApiError(403, "Only the book owner can accept this request.");
       }
       if (snapshot.status !== "requested") {
-        throw new ApiError(409, `Cannot accept exchange in status '${snapshot.status}'.`);
+        throw new ApiError(409, `Cannot accept request in status '${snapshot.status}'.`);
       }
 
-      // 1. Atomically reserve one copy first so two concurrent accepts can never oversell
       const book = await Book.findOneAndUpdate(
         { _id: snapshot.bookId, bookType: "peer", availableCopies: { $gt: 0 } },
         { $inc: { availableCopies: -1 } },
@@ -186,7 +212,6 @@ router.post("/exchanges/:id/accept", authenticate, writeRateLimiter, async (req,
         throw new ApiError(409, "No available copies left to accept this request.");
       }
 
-      // 2. Atomically transition requested -> accepted
       let exchange;
       try {
         exchange = await ExchangeRequest.findOneAndUpdate(
@@ -205,7 +230,7 @@ router.post("/exchanges/:id/accept", authenticate, writeRateLimiter, async (req,
         if (!session) {
           await Book.findByIdAndUpdate(snapshot.bookId, { $inc: { availableCopies: 1 } });
         }
-        throw new ApiError(409, "Exchange request is no longer in 'requested' status.");
+        throw new ApiError(409, "Request is no longer in 'requested' status.");
       }
 
       return { exchange, availableCopies: book.availableCopies };
@@ -213,8 +238,8 @@ router.post("/exchanges/:id/accept", authenticate, writeRateLimiter, async (req,
 
     return res.json({
       success: true,
-      message: `Accepted exchange request for "${result.exchange.bookTitle}".`,
-      exchange: result.exchange,
+      message: `Accepted peer-lending request for "${result.exchange.bookTitle}". Contact details are now shared.`,
+      exchange: sanitizeAndEnrichExchange(result.exchange),
       availableCopies: result.availableCopies
     });
   } catch (err) {
@@ -227,7 +252,7 @@ router.post("/exchanges/:id/decline", authenticate, writeRateLimiter, async (req
   try {
     const { id } = req.params;
     if (!isValidObjectId(id)) {
-      return res.status(400).json({ success: false, message: "Invalid exchange ID format." });
+      return res.status(400).json({ success: false, message: "Invalid request ID format." });
     }
 
     const updated = await ExchangeRequest.findOneAndUpdate(
@@ -238,54 +263,93 @@ router.post("/exchanges/:id/decline", authenticate, writeRateLimiter, async (req
 
     if (!updated) {
       const existing = await ExchangeRequest.findById(id).lean();
-      if (!existing) throw new ApiError(404, "Exchange request not found.");
+      if (!existing) throw new ApiError(404, "Peer-lending request not found.");
       if (String(existing.ownerId) !== req.user.id) {
-        throw new ApiError(403, "Only the book owner can decline this exchange request.");
+        throw new ApiError(403, "Only the book owner can decline this request.");
       }
-      throw new ApiError(409, `Cannot decline exchange in status '${existing.status}'.`);
+      throw new ApiError(409, `Cannot decline request in status '${existing.status}'.`);
     }
 
     return res.json({
       success: true,
-      message: `Declined exchange request for "${updated.bookTitle}".`,
-      exchange: updated
+      message: `Declined request for "${updated.bookTitle}".`,
+      exchange: sanitizeAndEnrichExchange(updated)
     });
   } catch (err) {
     next(err);
   }
 });
 
-// POST /exchanges/:id/handover - Owner hands over book (accepted -> handed_over)
+// POST /exchanges/:id/handover - Mutual confirmation: BOTH owner and requester confirm.
+// Transitions accepted -> handed_over (and sets dueDate) atomically once both sides confirm.
 router.post("/exchanges/:id/handover", authenticate, writeRateLimiter, async (req, res, next) => {
   try {
     const { id } = req.params;
     if (!isValidObjectId(id)) {
-      return res.status(400).json({ success: false, message: "Invalid exchange ID format." });
+      return res.status(400).json({ success: false, message: "Invalid request ID format." });
     }
 
-    const handedOverAt = new Date();
-    const dueDate = new Date(handedOverAt);
+    const snapshot = await ExchangeRequest.findById(id).lean();
+    if (!snapshot) throw new ApiError(404, "Peer-lending request not found.");
+
+    const isOwner = String(snapshot.ownerId) === req.user.id;
+    const isRequester = String(snapshot.requesterId) === req.user.id;
+    if (!isOwner && !isRequester) {
+      throw new ApiError(403, "Only the owner or borrower can confirm handover.");
+    }
+    if (snapshot.status !== "accepted") {
+      throw new ApiError(409, `Cannot confirm handover from status '${snapshot.status}'.`);
+    }
+
+    const now = new Date();
+    const dueDate = new Date(now);
     dueDate.setDate(dueDate.getDate() + LOAN_DURATION_DAYS);
 
+    const confirmField = isOwner ? "ownerHandoverConfirmedAt" : "requesterHandoverConfirmedAt";
+    const otherField = isOwner ? "requesterHandoverConfirmedAt" : "ownerHandoverConfirmedAt";
+
+    // Single atomic pipeline update records this party's confirmation and transitions
+    // status to "handed_over" iff the other party has already confirmed.
     const updated = await ExchangeRequest.findOneAndUpdate(
-      { _id: id, ownerId: req.user._id, status: "accepted" },
-      { $set: { status: "handed_over", handedOverAt, dueDate } },
-      { new: true }
+      { _id: id, status: "accepted", [confirmField]: { $exists: false } },
+      [
+        { $set: { [confirmField]: now } },
+        {
+          $set: {
+            status: {
+              $cond: [{ $ifNull: [`$${otherField}`, false] }, "handed_over", "accepted"]
+            },
+            handedOverAt: {
+              $cond: [{ $ifNull: [`$${otherField}`, false] }, now, "$handedOverAt"]
+            },
+            dueDate: {
+              $cond: [{ $ifNull: [`$${otherField}`, false] }, dueDate, "$dueDate"]
+            }
+          }
+        }
+      ],
+      { new: true, updatePipeline: true }
     ).lean();
 
     if (!updated) {
-      const existing = await ExchangeRequest.findById(id).lean();
-      if (!existing) throw new ApiError(404, "Exchange request not found.");
-      if (String(existing.ownerId) !== req.user.id) {
-        throw new ApiError(403, "Only the book owner can mark this exchange as handed over.");
+      const latest = await ExchangeRequest.findById(id).lean();
+      if (!latest) throw new ApiError(404, "Peer-lending request not found.");
+      if (latest.status !== "accepted") {
+        throw new ApiError(409, `Cannot confirm handover from status '${latest.status}'.`);
       }
-      throw new ApiError(409, `Cannot mark exchange as handed over from status '${existing.status}'.`);
+      throw new ApiError(409, "You have already confirmed handover. Waiting for the other party.");
     }
+
+    const completed = updated.status === "handed_over";
+    const awaiting = completed ? null : (isOwner ? "requester" : "owner");
 
     return res.json({
       success: true,
-      message: `"${updated.bookTitle}" marked as handed over.`,
-      exchange: updated
+      message: completed
+        ? `Both parties confirmed! "${updated.bookTitle}" is now handed over.`
+        : `Handover confirmed by ${isOwner ? "owner" : "borrower"}. Waiting for ${awaiting} confirmation.`,
+      confirmationPending: awaiting,
+      exchange: sanitizeAndEnrichExchange(updated)
     });
   } catch (err) {
     next(err);
@@ -296,7 +360,7 @@ router.post("/exchanges/:id/handover", authenticate, writeRateLimiter, async (re
 router.post("/exchanges/:id/return", authenticate, writeRateLimiter, async (req, res, next) => {
   const { id } = req.params;
   if (!isValidObjectId(id)) {
-    return res.status(400).json({ success: false, message: "Invalid exchange ID format." });
+    return res.status(400).json({ success: false, message: "Invalid request ID format." });
   }
 
   try {
@@ -315,13 +379,13 @@ router.post("/exchanges/:id/return", authenticate, writeRateLimiter, async (req,
 
       if (!exchange) {
         const existing = await ExchangeRequest.findById(id, null, sessionOpts).lean();
-        if (!existing) throw new ApiError(404, "Exchange request not found.");
+        if (!existing) throw new ApiError(404, "Peer-lending request not found.");
         const isParticipant =
           String(existing.ownerId) === req.user.id || String(existing.requesterId) === req.user.id;
         if (!isParticipant) {
-          throw new ApiError(403, "Only the owner or requester can mark this exchange as returned.");
+          throw new ApiError(403, "Only the owner or borrower can mark this book as returned.");
         }
-        throw new ApiError(409, `Cannot return exchange in status '${existing.status}'.`);
+        throw new ApiError(409, `Cannot return request in status '${existing.status}'.`);
       }
 
       let updatedBook;
@@ -353,8 +417,56 @@ router.post("/exchanges/:id/return", authenticate, writeRateLimiter, async (req,
     return res.json({
       success: true,
       message: `"${result.exchange.bookTitle}" marked as returned.`,
-      exchange: result.exchange,
+      exchange: sanitizeAndEnrichExchange(result.exchange),
       availableCopies: result.availableCopies
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /exchanges/:id/lost - Owner or borrower reports a handed-over book as lost (terminal state)
+// Leaves availableCopies un-restored since the copy is permanently lost.
+router.post("/exchanges/:id/lost", authenticate, writeRateLimiter, async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    if (!isValidObjectId(id)) {
+      return res.status(400).json({ success: false, message: "Invalid request ID format." });
+    }
+    const notes = typeof req.body?.notes === "string" ? req.body.notes.trim().slice(0, 500) : "";
+
+    const updated = await ExchangeRequest.findOneAndUpdate(
+      {
+        _id: id,
+        status: "handed_over",
+        $or: [{ ownerId: req.user._id }, { requesterId: req.user._id }]
+      },
+      {
+        $set: {
+          status: "lost",
+          lostAt: new Date(),
+          lostReportedBy: req.user._id,
+          lostNotes: notes
+        }
+      },
+      { new: true }
+    ).lean();
+
+    if (!updated) {
+      const existing = await ExchangeRequest.findById(id).lean();
+      if (!existing) throw new ApiError(404, "Peer-lending request not found.");
+      const isParticipant =
+        String(existing.ownerId) === req.user.id || String(existing.requesterId) === req.user.id;
+      if (!isParticipant) {
+        throw new ApiError(403, "Only the owner or borrower can report this book as lost.");
+      }
+      throw new ApiError(409, `Cannot report lost from status '${existing.status}'.`);
+    }
+
+    return res.json({
+      success: true,
+      message: `"${updated.bookTitle}" reported as lost. Inventory remains decremented.`,
+      exchange: sanitizeAndEnrichExchange(updated)
     });
   } catch (err) {
     next(err);
@@ -365,7 +477,7 @@ router.post("/exchanges/:id/return", authenticate, writeRateLimiter, async (req,
 router.post("/exchanges/:id/cancel", authenticate, writeRateLimiter, async (req, res, next) => {
   const { id } = req.params;
   if (!isValidObjectId(id)) {
-    return res.status(400).json({ success: false, message: "Invalid exchange ID format." });
+    return res.status(400).json({ success: false, message: "Invalid request ID format." });
   }
 
   try {
@@ -373,19 +485,19 @@ router.post("/exchanges/:id/cancel", authenticate, writeRateLimiter, async (req,
       const sessionOpts = session ? { session } : {};
 
       const snapshot = await ExchangeRequest.findById(id, null, sessionOpts).lean();
-      if (!snapshot) throw new ApiError(404, "Exchange request not found.");
+      if (!snapshot) throw new ApiError(404, "Peer-lending request not found.");
 
       const isOwner = String(snapshot.ownerId) === req.user.id;
       const isRequester = String(snapshot.requesterId) === req.user.id;
       if (!isOwner && !isRequester) {
-        throw new ApiError(403, "Only the requester or owner can cancel this exchange.");
+        throw new ApiError(403, "Only the requester or owner can cancel this request.");
       }
 
       if (snapshot.status === "requested" && !isRequester) {
         throw new ApiError(403, "Only the requester can cancel a pending request. Owners should decline it instead.");
       }
       if (snapshot.status !== "requested" && snapshot.status !== "accepted") {
-        throw new ApiError(409, `Cannot cancel exchange in status '${snapshot.status}'.`);
+        throw new ApiError(409, `Cannot cancel request in status '${snapshot.status}'.`);
       }
 
       const previousStatus = snapshot.status;
@@ -402,7 +514,7 @@ router.post("/exchanges/:id/cancel", authenticate, writeRateLimiter, async (req,
       ).lean();
 
       if (!exchange) {
-        throw new ApiError(409, "Exchange state changed concurrently. Please refresh and try again.");
+        throw new ApiError(409, "Request state changed concurrently. Please refresh and try again.");
       }
 
       let availableCopies = null;
@@ -437,8 +549,8 @@ router.post("/exchanges/:id/cancel", authenticate, writeRateLimiter, async (req,
 
     return res.json({
       success: true,
-      message: `Cancelled exchange request for "${result.exchange.bookTitle}".`,
-      exchange: result.exchange,
+      message: `Cancelled request for "${result.exchange.bookTitle}".`,
+      exchange: sanitizeAndEnrichExchange(result.exchange),
       availableCopies: result.availableCopies
     });
   } catch (err) {

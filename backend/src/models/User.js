@@ -8,6 +8,10 @@ const userSchema = new mongoose.Schema({
     type: String,
     enum: ["admin", "student"],
     default: "student"
+  },
+  tokenVersion: {
+    type: Number,
+    default: 0
   }
 }, { timestamps: true });
 

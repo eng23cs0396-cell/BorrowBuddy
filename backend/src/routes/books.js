@@ -2,6 +2,7 @@ const express = require("express");
 const Book = require("../models/Book");
 const Borrow = require("../models/Borrow");
 const ExchangeRequest = require("../models/ExchangeRequest");
+const { MAX_PEER_COPIES } = require("../config/env");
 const { authenticate, requireRole } = require("../middleware/auth");
 const { writeRateLimiter } = require("../middleware/rateLimit");
 const {
@@ -37,7 +38,7 @@ router.get("/books", async (req, res, next) => {
     const [totalBooks, books] = await Promise.all([
       Book.countDocuments(query),
       Book.find(query)
-        .populate("ownerId", "name email")
+        .populate("ownerId", "name")
         .sort({ title: 1 })
         .skip(skip)
         .limit(limit)
@@ -84,7 +85,7 @@ router.get("/books/:id", async (req, res, next) => {
       return res.status(400).json({ success: false, message: "Invalid book ID format." });
     }
 
-    const book = await Book.findById(id).populate("ownerId", "name email").lean();
+    const book = await Book.findById(id).populate("ownerId", "name").lean();
     if (!book) {
       return res.status(404).json({ success: false, message: "Book not found." });
     }
@@ -175,11 +176,11 @@ router.post("/books/peer", authenticate, writeRateLimiter, async (req, res, next
       return res.status(400).json({ success: false, message: "Valid book author is required." });
     }
 
-    const copies = parseStrictInteger(totalCopies, { min: 1 });
+    const copies = parseStrictInteger(totalCopies, { min: 1, max: MAX_PEER_COPIES });
     if (copies === null) {
       return res.status(400).json({
         success: false,
-        message: "Total copies must be a positive whole number (at least 1)."
+        message: `Total copies for a peer-lending listing must be a whole number between 1 and ${MAX_PEER_COPIES}.`
       });
     }
 
@@ -289,11 +290,14 @@ router.patch("/books/:id", authenticate, writeRateLimiter, async (req, res, next
 
     let parsedCopies = null;
     if (totalCopies !== undefined) {
-      parsedCopies = parseStrictInteger(totalCopies, { min: 1 });
+      const maxAllowed = existing.bookType === "peer" ? MAX_PEER_COPIES : Number.MAX_SAFE_INTEGER;
+      parsedCopies = parseStrictInteger(totalCopies, { min: 1, max: maxAllowed });
       if (parsedCopies === null) {
         return res.status(400).json({
           success: false,
-          message: "Total copies must be a positive whole number (at least 1)."
+          message: existing.bookType === "peer"
+            ? `Total copies for a peer-lending listing must be a whole number between 1 and ${MAX_PEER_COPIES}.`
+            : "Total copies must be a positive whole number (at least 1)."
         });
       }
     }

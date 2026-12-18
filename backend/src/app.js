@@ -4,7 +4,7 @@ const helmet = require("helmet");
 const path = require("path");
 const swaggerUi = require("swagger-ui-express");
 
-const { ALLOWED_ORIGINS, isProduction } = require("./config/env");
+const { ALLOWED_ORIGINS, TRUST_PROXY, isProduction } = require("./config/env");
 const { apiRateLimiter } = require("./middleware/rateLimit");
 const { notFoundHandler, errorHandler } = require("./middleware/errorHandler");
 const healthRoutes = require("./routes/health");
@@ -16,6 +16,9 @@ const reservationRoutes = require("./routes/reservations");
 const openApiSpec = require("./docs/openapi");
 
 const app = express();
+
+// Trust reverse proxy headers (e.g. X-Forwarded-For) when configured so rate limits work accurately
+app.set("trust proxy", TRUST_PROXY);
 
 // Strict CSP: NO 'unsafe-inline' for scripts or inline event handler attributes
 app.use(

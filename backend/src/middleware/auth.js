@@ -29,13 +29,24 @@ async function authenticate(req, res, next) {
     });
   }
 
-  // Always check user and current role against the database instead of trusting token claims
+  // Always check user, token revocation version, and current role against DB
   try {
-    const user = await User.findById(decoded.id).select("name email role createdAt updatedAt").lean();
+    const user = await User.findById(decoded.id)
+      .select("name email role tokenVersion createdAt updatedAt")
+      .lean();
     if (!user) {
       return res.status(401).json({
         success: false,
         message: "Account no longer exists. Please log in again."
+      });
+    }
+
+    const currentVersion = user.tokenVersion || 0;
+    const tokenVersion = decoded.tv ?? 0;
+    if (tokenVersion !== currentVersion) {
+      return res.status(401).json({
+        success: false,
+        message: "Session has been revoked. Please log in again."
       });
     }
 

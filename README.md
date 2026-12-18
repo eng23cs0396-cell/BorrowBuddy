@@ -1,6 +1,6 @@
-# 📚 LibShare - Library Management & Peer Exchange Platform
+# 📚 LibShare - Library Management & Peer Lending Platform
 
-LibShare is a full-stack library management and peer-to-peer book sharing platform built with **Node.js, Express 5, MongoDB/Mongoose, and Vanilla Web Technologies**. It supports library loans (with borrow limits, renewals, overdue fines, and reservations), peer-owned book exchanges with an atomic state machine, hardened DB-verified JWT auth, strict CSP, Docker, and GitHub Actions CI.
+LibShare is a full-stack library management and **peer-to-peer book lending** platform built with **Node.js, Express 5, MongoDB/Mongoose, and Vanilla Web Technologies**. It supports library loans (with borrow limits, renewals, overdue fines, and expiring reservation holds), peer lending (not barter swaps) with an atomic state machine, DB-verified JWT auth with server-side logout revocation, strict CSP, Docker, and GitHub Actions CI.
 
 ---
 
@@ -16,12 +16,12 @@ libshare/
 │   ├── server.js                 # Entry point & graceful shutdown
 │   ├── scripts/seedAdmin.js      # Safe CLI admin creation (`npm run seed:admin`)
 │   ├── src/
-│   │   ├── app.js                # Express app (strict CSP, CORS, rate limits, Swagger, static UI)
+│   │   ├── app.js                # Express app (trust proxy, strict CSP, CORS, rate limits, Swagger, static UI)
 │   │   ├── config/               # env.js (dotenv + prod JWT guard), db.js
 │   │   ├── models/               # User, Book, Borrow, ExchangeRequest, Reservation
-│   │   ├── middleware/           # DB-backed Bearer auth, role guard, rate limiters, error handler
+│   │   ├── middleware/           # DB-backed Bearer auth + revocation check, role guard, rate limiters, error handler
 │   │   ├── routes/               # health, auth, books, borrows, exchanges, reservations
-│   │   ├── utils/                # validation helpers, transaction wrapper
+│   │   ├── utils/                # validation helpers, reservation hold logic, transaction wrapper
 │   │   └── docs/openapi.js       # OpenAPI 3.0 spec
 │   └── tests/api.test.js         # Isolated automated API suite (`libshare_test`)
 ├── frontend/
@@ -42,17 +42,21 @@ libshare/
 
 ---
 
-## 🔄 Peer Exchange State Machine
+## 🔄 Peer Lending State Machine
 
-Books have `bookType: "library" | "peer"` and `ownerId` (`null` for library books, user ID for peer-owned books).
+Books have `bookType: "library" | "peer"` and `ownerId` (`null` for library books, user ID for peer-owned books). Peer-lending listings are capped at `MAX_PEER_COPIES` (default `3`).
 
-- `requested` → `accepted` *(owner only; atomically reserves 1 copy)*
+> **Privacy:** Public catalog endpoints (`GET /books`, `GET /books/:id`) return only the owner's `name` — never their email. Participant emails in `/exchanges` are revealed **only** once a request reaches `accepted`, `handed_over`, or `lost`.
+
+Transitions:
+- `requested` → `accepted` *(owner only; atomically reserves 1 copy & shares contact emails)*
 - `requested` → `declined` *(owner only)*
 - `requested` → `cancelled` *(requester only)*
-- `accepted` → `handed_over` *(owner only; sets `dueDate`)*
+- `accepted` → `handed_over` *(**mutual confirmation**: both owner and borrower must call `/handover`; sets `dueDate` + tracks overdue status)*
 - `accepted` → `cancelled` *(owner or requester; atomically restores 1 copy)*
 - `handed_over` → `returned` *(owner or requester; atomically restores 1 copy)*
-- Terminal states: `returned`, `declined`, `cancelled`
+- `handed_over` → `lost` *(owner or requester; terminal state, leaves copy decremented)*
+- Terminal states: `returned`, `declined`, `cancelled`, `lost`
 
 All transitions use atomic conditional `findOneAndUpdate` calls with explicit standalone-MongoDB rollback on book update failures (and true ACID transactions when running on a replica set / Atlas).
 
@@ -68,42 +72,44 @@ Interactive Swagger UI: **`http://localhost:5000/api-docs`** (raw spec: `/api-do
 | `GET` | `/health` | No | Server uptime and MongoDB readiness |
 | `POST` | `/register` | No | Register a student account (`201`, duplicate `409`) |
 | `POST` | `/login` | No | Sign in and receive JWT (`200`, invalid `401`) |
+| `POST` | `/logout` | Bearer | Revoke all active tokens server-side (`tokenVersion` bump) |
 | `GET` | `/me` | Bearer | DB-verified profile + active loan & fine summary |
 
 ### Books
 | Method | Endpoint | Auth | Description |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/books` | No | Paginated catalog (`?search=&type=library\|peer&page=&limit=`) |
+| `GET` | `/books` | No | Paginated catalog (`?search=&type=library\|peer&page=&limit=`), owner `name` only |
 | `GET` | `/books/mine` | Bearer | Current user's peer-listed books |
-| `GET` | `/books/:id` | No | Single book details |
+| `GET` | `/books/:id` | No | Single book details (owner `name` only) |
 | `POST` | `/books` | Admin | Add library-owned book |
-| `POST` | `/books/peer` | Bearer | List a peer-owned book for exchange |
+| `POST` | `/books/peer` | Bearer | List peer-owned book (`1..MAX_PEER_COPIES`, default `3`) |
 | `PATCH` | `/books/:id` | Admin / Owner | Single atomic conditional update (stock-race safe) |
-| `DELETE` | `/books/:id` | Admin / Owner | Delete book (blocked with `409` if active loans/exchanges exist) |
+| `DELETE` | `/books/:id` | Admin / Owner | Delete book (blocked with `409` if active loans/requests exist) |
 
 ### Library Loans & Reservations
 | Method | Endpoint | Auth | Description |
 | :--- | :--- | :--- | :--- |
-| `POST` | `/borrow/:bookId` | Bearer | Borrow library copy (borrow limit, overdue & unpaid fine checks) |
+| `POST` | `/borrow/:bookId` | Bearer | Borrow library copy (protects notified reservation holds, enforces borrow limit, overdue & fine checks) |
 | `POST` | `/borrow/:borrowId/renew` | Owner | Renew active non-overdue loan (`+7d`, max renewals, no pending reservation) |
-| `POST` | `/return/:borrowId` | Owner / Admin | Return atomically with standalone rollback, fines & reservation notification |
+| `POST` | `/return/:borrowId` | Owner / Admin | Return atomically with standalone rollback, fines & reservation hold notification |
 | `GET` | `/my-borrows` | Bearer | Current user's loans with live overdue/fine fields |
 | `GET` | `/admin/borrows` | Admin | All loans (`?status=active\|overdue\|unpaid\|returned`) |
 | `POST` | `/admin/borrows/:borrowId/pay-fine` | Admin | Mark overdue fine paid |
 | `POST` | `/reservations` | Bearer | Reserve an out-of-stock library book |
-| `GET` | `/my-reservations` | Bearer | Current user's reservations |
-| `POST` | `/reservations/:id/cancel` | Owner / Admin | Cancel reservation (`DELETE /reservations/:id` also supported) |
+| `GET` | `/my-reservations` | Bearer | Current user's reservations (lazily expires stale holds) |
+| `POST` | `/reservations/:id/cancel` | Owner / Admin | Cancel reservation (promotes next pending user if cancelled while notified) |
 
-### Peer Exchanges
+### Peer Lending (`/exchanges`)
 | Method | Endpoint | Auth | Description |
 | :--- | :--- | :--- | :--- |
-| `POST` | `/exchanges` | Bearer | Create exchange request (`-> requested`) |
-| `GET` | `/exchanges` | Bearer | List user's exchanges (`?role=owner\|requester&status=`) |
-| `GET` | `/exchanges/:id` | Participant / Admin | Single exchange request |
-| `POST` | `/exchanges/:id/accept` | Owner | `requested -> accepted` (atomic copy reserve) |
+| `POST` | `/exchanges` | Bearer | Request to borrow a peer-owned book (`-> requested`) |
+| `GET` | `/exchanges` | Bearer | List user's requests (`?role=owner\|requester&status=active\|overdue\|lost\|returned`) |
+| `GET` | `/exchanges/:id` | Participant / Admin | Single request (emails hidden unless accepted/handed_over/lost) |
+| `POST` | `/exchanges/:id/accept` | Owner | `requested -> accepted` (atomic copy reserve & contact sharing) |
 | `POST` | `/exchanges/:id/decline` | Owner | `requested -> declined` |
-| `POST` | `/exchanges/:id/handover` | Owner | `accepted -> handed_over` |
+| `POST` | `/exchanges/:id/handover` | Participant | Mutual confirmation (`accepted -> handed_over` once both confirm) |
 | `POST` | `/exchanges/:id/return` | Participant | `handed_over -> returned` (atomic copy restore + rollback) |
+| `POST` | `/exchanges/:id/lost` | Participant | `handed_over -> lost` (terminal; copy stays decremented) |
 | `POST` | `/exchanges/:id/cancel` | Participant | Cancel `requested` (requester) or `accepted` (either; restores copy) |
 
 ---
@@ -111,7 +117,8 @@ Interactive Swagger UI: **`http://localhost:5000/api-docs`** (raw spec: `/api-do
 ## 🔒 Security Highlights
 
 - **Strict CSP:** `script-src 'self'` and `script-src-attr 'none'` (all frontend scripts live in `frontend/js/` with zero inline handlers). Relaxed CSP is scoped exclusively to `/api-docs`.
-- **DB-verified JWT auth:** Tokens only carry the user ID; every authenticated request verifies user existence and current `role` against MongoDB.
+- **DB-verified JWT auth & revocation:** Tokens carry only `{ id, tv }`; every authenticated request checks user existence, `tokenVersion`, and current `role` against MongoDB. `POST /logout` increments `tokenVersion`, immediately revoking all active tokens. *(The frontend stores the token in `localStorage`, mitigated by the strict CSP.)*
+- **Reverse-proxy support:** Set `TRUST_PROXY=1` behind Nginx/Render/Railway so rate limits key on real client IPs.
 - **Layered rate limiting:** `apiRateLimiter` (global), `writeRateLimiter` (mutations), and `authRateLimiter` (`/register`, `/login`).
 - **Fail-fast config:** Production startup refuses to run without `JWT_SECRET`.
 
@@ -139,4 +146,4 @@ Access the app at **`http://localhost:5000`** and Swagger UI at **`http://localh
 cd backend
 npm test
 ```
-Runs against an isolated `libshare_test` database covering auth/DB role revocation, strict CSP headers, atomic `PATCH /books/:id` under concurrency, standalone MongoDB return rollback fault injection, borrow limits (including concurrent boundary), renewals, fines, reservations, full peer exchange state machine & concurrent accepts, and error handling.
+Runs against an isolated `libshare_test` database.

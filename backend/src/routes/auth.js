@@ -113,9 +113,9 @@ router.post("/login", authRateLimiter, async (req, res, next) => {
       });
     }
 
-    // Only embed user ID in the JWT; role & profile are always verified against DB per request
+    // Embed user ID and tokenVersion only; role & revocation are verified against DB per request
     const token = jwt.sign(
-      { id: user._id },
+      { id: user._id, tv: user.tokenVersion || 0 },
       JWT_SECRET,
       { expiresIn: JWT_EXPIRES_IN }
     );
@@ -132,6 +132,18 @@ router.post("/login", authRateLimiter, async (req, res, next) => {
         email: user.email,
         role: user.role
       }
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post("/logout", authenticate, async (req, res, next) => {
+  try {
+    await User.findByIdAndUpdate(req.user._id, { $inc: { tokenVersion: 1 } });
+    return res.json({
+      success: true,
+      message: "Logged out. All active sessions have been revoked."
     });
   } catch (err) {
     next(err);

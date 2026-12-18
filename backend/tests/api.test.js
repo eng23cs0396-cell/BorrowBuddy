@@ -5,6 +5,9 @@ process.env.JWT_SECRET = "test_secret_key_for_libshare_suite";
 process.env.MAX_ACTIVE_BORROWS = "3";
 process.env.MAX_RENEWALS = "2";
 process.env.FINE_PER_DAY = "5";
+process.env.MAX_PEER_COPIES = "3";
+process.env.RESERVATION_HOLD_HOURS = "48";
+process.env.TRUST_PROXY = "1";
 
 const http = require("http");
 const assert = require("assert");
@@ -112,10 +115,11 @@ async function runAllTests() {
     /* 1. SYSTEM, STRICT CSP, DOCS & STATIC ASSETS                        */
     /* ------------------------------------------------------------------ */
 
-    await test("GET /health reports healthy DB & Helmet sets strict CSP without unsafe-inline scripts", async () => {
+    await test("GET /health reports healthy DB, strict CSP, and trust proxy configured", async () => {
       const res = await apiRequest("GET", "/health");
       assert.strictEqual(res.status, 200);
       assert.strictEqual(res.body.database.connected, true);
+      assert.strictEqual(app.get("trust proxy"), 1);
       const csp = res.headers["content-security-policy"] || "";
       assert.ok(csp.includes("script-src 'self'"), `Expected strict script-src in CSP, got: ${csp}`);
       assert.ok(!csp.includes("script-src 'self' 'unsafe-inline'"), "script-src must not allow unsafe-inline");
@@ -198,6 +202,23 @@ async function runAllTests() {
       // Delete user in DB — still-valid JWT MUST get 401 immediately
       await User.deleteOne({ _id: tempUser._id });
       assert.strictEqual((await apiRequest("GET", "/me", null, { token: tempToken })).status, 401);
+    });
+
+    await test("POST /logout revokes active JWT server-side via tokenVersion", async () => {
+      const logoutEmail = `logout_${ts}@test.com`;
+      await apiRequest("POST", "/register", { name: "Logout User", email: logoutEmail, password: "StrongPassword123" });
+      const token = (await apiRequest("POST", "/login", { email: logoutEmail, password: "StrongPassword123" })).body.token;
+
+      assert.strictEqual((await apiRequest("GET", "/me", null, { token })).status, 200);
+      const lo = await apiRequest("POST", "/logout", null, { token });
+      assert.strictEqual(lo.status, 200);
+
+      // Same token must now be rejected immediately
+      assert.strictEqual((await apiRequest("GET", "/me", null, { token })).status, 401);
+
+      // Fresh login works again
+      const newToken = (await apiRequest("POST", "/login", { email: logoutEmail, password: "StrongPassword123" })).body.token;
+      assert.strictEqual((await apiRequest("GET", "/me", null, { token: newToken })).status, 200);
     });
 
     // Seed permanent admin, Bob, and Charlie
@@ -417,7 +438,7 @@ async function runAllTests() {
       await apiRequest("POST", `/return/${borrowId}`, null, { token: aliceToken });
     });
 
-    await test("Reservations reject in-stock books, notify next user on return, and fulfill on borrow", async () => {
+    await test("Reservations protect notified hold window, expire stale holds, and promote next user", async () => {
       const book = await Book.create({
         title: `Reserve Flow ${ts}`,
         author: "Q",
@@ -430,26 +451,60 @@ async function runAllTests() {
       assert.strictEqual((await apiRequest("POST", "/reservations", { bookId: book._id }, { token: bobToken })).status, 409);
 
       const br = await apiRequest("POST", `/borrow/${book._id}`, null, { token: aliceToken });
-      const resv = await apiRequest("POST", "/reservations", { bookId: book._id }, { token: bobToken });
-      assert.strictEqual(resv.status, 201);
-      assert.strictEqual(resv.body.reservation.status, "pending");
+      const bobResv = await apiRequest("POST", "/reservations", { bookId: book._id }, { token: bobToken });
+      const charlieResv = await apiRequest("POST", "/reservations", { bookId: book._id }, { token: charlieToken });
+      assert.strictEqual(bobResv.status, 201);
+      assert.strictEqual(bobResv.body.reservation.status, "pending");
+      assert.strictEqual(charlieResv.status, 201);
+      assert.strictEqual(charlieResv.body.queuePosition, 2);
 
       // Duplicate reservation rejected (409)
       assert.strictEqual((await apiRequest("POST", "/reservations", { bookId: book._id }, { token: bobToken })).status, 409);
 
-      // Alice returns -> Bob's reservation automatically becomes "notified"
+      // Alice returns -> Bob's reservation automatically becomes "notified" with holdExpiresAt
       const ret = await apiRequest("POST", `/return/${br.body.borrow._id}`, null, { token: aliceToken });
       assert.strictEqual(ret.status, 200);
       assert.ok(ret.body.nextReservation);
       assert.strictEqual(ret.body.nextReservation.status, "notified");
+      assert.ok(ret.body.nextReservation.holdExpiresAt, "Notified reservation must have holdExpiresAt");
 
-      // Bob borrows -> reservation becomes "fulfilled"
-      const bobBorrow = await apiRequest("POST", `/borrow/${book._id}`, null, { token: bobToken });
-      assert.strictEqual(bobBorrow.status, 200);
-      const resvAfter = await Reservation.findById(resv.body.reservation._id).lean();
-      assert.strictEqual(resvAfter.status, "fulfilled");
+      // Charlie CANNOT steal Bob's held copy while hold is active!
+      const stealAttempt = await apiRequest("POST", `/borrow/${book._id}`, null, { token: charlieToken });
+      assert.strictEqual(stealAttempt.status, 409);
 
-      await apiRequest("POST", `/return/${bobBorrow.body.borrow._id}`, null, { token: bobToken });
+      // Simulate Bob's hold expiring -> lazy expiry promotes Charlie to "notified"
+      await Reservation.findByIdAndUpdate(bobResv.body.reservation._id, {
+        $set: { holdExpiresAt: new Date(Date.now() - 60 * 1000) }
+      });
+
+      // Charlie (now promoted) borrows and fulfills his reservation; Bob's is expired
+      const charlieBorrow = await apiRequest("POST", `/borrow/${book._id}`, null, { token: charlieToken });
+      assert.strictEqual(charlieBorrow.status, 200);
+      assert.strictEqual((await Reservation.findById(bobResv.body.reservation._id).lean()).status, "expired");
+      assert.strictEqual((await Reservation.findById(charlieResv.body.reservation._id).lean()).status, "fulfilled");
+
+      await apiRequest("POST", `/return/${charlieBorrow.body.borrow._id}`, null, { token: charlieToken });
+    });
+
+    await test("Cancelling a notified reservation promotes the next pending user", async () => {
+      const book = await Book.create({
+        title: `Cancel Hold ${ts}`,
+        author: "Q2",
+        totalCopies: 1,
+        availableCopies: 1,
+        bookType: "library"
+      });
+      const br = await apiRequest("POST", `/borrow/${book._id}`, null, { token: aliceToken });
+      const bobResv = await apiRequest("POST", "/reservations", { bookId: book._id }, { token: bobToken });
+      const charlieResv = await apiRequest("POST", "/reservations", { bookId: book._id }, { token: charlieToken });
+      await apiRequest("POST", `/return/${br.body.borrow._id}`, null, { token: aliceToken });
+
+      const cancelRes = await apiRequest("POST", `/reservations/${bobResv.body.reservation._id}/cancel`, null, { token: bobToken });
+      assert.strictEqual(cancelRes.status, 200);
+      assert.ok(cancelRes.body.nextReservation);
+      assert.strictEqual(String(cancelRes.body.nextReservation._id), String(charlieResv.body.reservation._id));
+      assert.strictEqual(cancelRes.body.nextReservation.status, "notified");
+      await apiRequest("POST", `/reservations/${charlieResv.body.reservation._id}/cancel`, null, { token: charlieToken });
     });
 
     await test("Overdue loans compute fines, block new borrows until paid, and admin can mark paid", async () => {
@@ -486,10 +541,35 @@ async function runAllTests() {
     });
 
     /* ------------------------------------------------------------------ */
-    /* 6. PEER-TO-PEER EXCHANGE STATE MACHINE                             */
+    /* 6. PEER LENDING PRIVACY, COPY CAP & STATE MACHINE                  */
     /* ------------------------------------------------------------------ */
 
-    await test("Peer listing & full exchange happy path: requested -> accepted -> handed_over -> returned", async () => {
+    await test("Peer copy cap (MAX_PEER_COPIES=3) enforced and public catalog never leaks owner email", async () => {
+      // 500 copies and 4 copies must be rejected with 400
+      assert.strictEqual((await apiRequest("POST", "/books/peer", { title: "Huge", author: "A", totalCopies: 500 }, { token: aliceToken })).status, 400);
+      assert.strictEqual((await apiRequest("POST", "/books/peer", { title: "Too Many", author: "A", totalCopies: 4 }, { token: aliceToken })).status, 400);
+
+      const okRes = await apiRequest("POST", "/books/peer", { title: `Privacy Book ${ts}`, author: "Priv", totalCopies: 3 }, { token: aliceToken });
+      assert.strictEqual(okRes.status, 201);
+      const peerId = okRes.body.book._id;
+
+      // PATCH cannot exceed MAX_PEER_COPIES either
+      assert.strictEqual((await apiRequest("PATCH", `/books/${peerId}`, { totalCopies: 10 }, { token: aliceToken })).status, 400);
+
+      // Public GET /books and GET /books/:id must NEVER expose owner email
+      const listRes = await apiRequest("GET", `/books?type=peer&search=${ts}`);
+      assert.strictEqual(listRes.status, 200);
+      const listed = listRes.body.books.find(b => String(b._id) === String(peerId));
+      assert.ok(listed);
+      assert.strictEqual(listed.ownerId.name, "Alice");
+      assert.strictEqual(listed.ownerId.email, undefined, "Public GET /books must NOT leak owner email");
+
+      const singleRes = await apiRequest("GET", `/books/${peerId}`);
+      assert.strictEqual(singleRes.status, 200);
+      assert.strictEqual(singleRes.body.book.ownerId.email, undefined, "Public GET /books/:id must NOT leak owner email");
+    });
+
+    await test("Peer lending happy path: privacy gate, mutual handover, overdue tracking & return", async () => {
       const peerRes = await apiRequest(
         "POST",
         "/books/peer",
@@ -500,53 +580,161 @@ async function runAllTests() {
       assert.strictEqual(peerRes.body.book.bookType, "peer");
       const peerBookId = peerRes.body.book._id;
 
-      // Cannot borrow peer book through /borrow
       assert.strictEqual((await apiRequest("POST", `/borrow/${peerBookId}`, null, { token: bobToken })).status, 400);
-      // Cannot request own book
       assert.strictEqual((await apiRequest("POST", "/exchanges", { bookId: peerBookId }, { token: aliceToken })).status, 400);
-      // Cannot request library book through /exchanges
       assert.strictEqual((await apiRequest("POST", "/exchanges", { bookId: libraryBookId }, { token: bobToken })).status, 400);
 
       const reqRes = await apiRequest("POST", "/exchanges", { bookId: peerBookId, message: "Meet at 5pm?" }, { token: bobToken });
       assert.strictEqual(reqRes.status, 201);
-      assert.strictEqual(reqRes.body.exchange.status, "requested");
       const exId = reqRes.body.exchange._id;
+
+      // Emails hidden while status is "requested"
+      const beforeAccept = await apiRequest("GET", `/exchanges/${exId}`, null, { token: bobToken });
+      assert.strictEqual(beforeAccept.body.exchange.ownerId.email, undefined, "Email must be hidden before acceptance");
+      assert.strictEqual(beforeAccept.body.exchange.requesterId.email, undefined);
 
       // Invalid early transitions rejected
       assert.strictEqual((await apiRequest("POST", `/exchanges/${exId}/handover`, null, { token: aliceToken })).status, 409);
       assert.strictEqual((await apiRequest("POST", `/exchanges/${exId}/return`, null, { token: bobToken })).status, 409);
-      // Requester cannot accept
-      assert.strictEqual((await apiRequest("POST", `/exchanges/${exId}/accept`, null, { token: bobToken })).status, 403);
+      assert.strictEqual((await apiRequest("POST", `/exchanges/${exId}/lost`, null, { token: bobToken })).status, 409);
 
-      // Accept -> reserves copy (1 -> 0)
+      // Accept -> reserves copy (1 -> 0) and shares emails
       const acc = await apiRequest("POST", `/exchanges/${exId}/accept`, null, { token: aliceToken });
       assert.strictEqual(acc.status, 200);
-      assert.strictEqual(acc.body.exchange.status, "accepted");
       assert.strictEqual(acc.body.availableCopies, 0);
 
-      // Cannot delete peer book while accepted exchange is active
+      const afterAccept = await apiRequest("GET", `/exchanges/${exId}`, null, { token: bobToken });
+      assert.strictEqual(afterAccept.body.exchange.ownerId.email, aliceEmail);
+      assert.strictEqual(afterAccept.body.exchange.requesterId.email, bobEmail);
+
+      // Cannot delete peer book while accepted
       assert.strictEqual((await apiRequest("DELETE", `/books/${peerBookId}`, null, { token: aliceToken })).status, 409);
-      // Cannot decline after accept
-      assert.strictEqual((await apiRequest("POST", `/exchanges/${exId}/decline`, null, { token: aliceToken })).status, 409);
 
-      // Handover -> handed_over with dueDate
-      const hand = await apiRequest("POST", `/exchanges/${exId}/handover`, null, { token: aliceToken });
-      assert.strictEqual(hand.status, 200);
-      assert.strictEqual(hand.body.exchange.status, "handed_over");
-      assert.ok(hand.body.exchange.dueDate);
+      // Mutual handover confirmation: owner confirms first -> still "accepted"
+      const h1 = await apiRequest("POST", `/exchanges/${exId}/handover`, null, { token: aliceToken });
+      assert.strictEqual(h1.status, 200);
+      assert.strictEqual(h1.body.exchange.status, "accepted");
+      assert.strictEqual(h1.body.confirmationPending, "requester");
+      // Duplicate confirmation by owner rejected (409)
+      assert.strictEqual((await apiRequest("POST", `/exchanges/${exId}/handover`, null, { token: aliceToken })).status, 409);
 
-      // Cannot cancel after handover
-      assert.strictEqual((await apiRequest("POST", `/exchanges/${exId}/cancel`, null, { token: bobToken })).status, 409);
+      // Borrower confirms second -> transitions to "handed_over" with dueDate
+      const h2 = await apiRequest("POST", `/exchanges/${exId}/handover`, null, { token: bobToken });
+      assert.strictEqual(h2.status, 200);
+      assert.strictEqual(h2.body.exchange.status, "handed_over");
+      assert.ok(h2.body.exchange.dueDate);
 
-      // Return -> restores copy (0 -> 1)
+      // Overdue tracking for peer loans
+      await ExchangeRequest.findByIdAndUpdate(exId, { $set: { dueDate: new Date(Date.now() - 4 * 24 * 60 * 60 * 1000) } });
+      const overdueList = await apiRequest("GET", "/exchanges?status=overdue", null, { token: aliceToken });
+      assert.strictEqual(overdueList.status, 200);
+      const foundOverdue = overdueList.body.exchanges.find(e => String(e._id) === String(exId));
+      assert.ok(foundOverdue);
+      assert.strictEqual(foundOverdue.isOverdue, true);
+      assert.strictEqual(foundOverdue.lateDays, 4);
+
+      // Return -> restores copy (0 -> 1) and hides emails again
       const ret = await apiRequest("POST", `/exchanges/${exId}/return`, null, { token: bobToken });
       assert.strictEqual(ret.status, 200);
-      assert.strictEqual(ret.body.exchange.status, "returned");
       assert.strictEqual(ret.body.availableCopies, 1);
+
+      const afterReturn = await apiRequest("GET", `/exchanges/${exId}`, null, { token: bobToken });
+      assert.strictEqual(afterReturn.body.exchange.ownerId.email, undefined, "Email should be hidden after return");
 
       // Terminal state rejects further transitions
       assert.strictEqual((await apiRequest("POST", `/exchanges/${exId}/return`, null, { token: aliceToken })).status, 409);
+      assert.strictEqual((await apiRequest("POST", `/exchanges/${exId}/lost`, null, { token: aliceToken })).status, 409);
+    });
+
+    await test("Peer lending decline flow and terminal-state guards", async () => {
+      const peerRes = await apiRequest("POST", "/books/peer", { title: `Decline Book ${ts}`, author: "D", totalCopies: 1 }, { token: aliceToken });
+      const peerBookId = peerRes.body.book._id;
+      const reqRes = await apiRequest("POST", "/exchanges", { bookId: peerBookId }, { token: bobToken });
+      const exId = reqRes.body.exchange._id;
+
+      // Owner declines -> declined, stock untouched (1)
+      const dec = await apiRequest("POST", `/exchanges/${exId}/decline`, null, { token: aliceToken });
+      assert.strictEqual(dec.status, 200);
+      assert.strictEqual(dec.body.exchange.status, "declined");
+      assert.strictEqual((await Book.findById(peerBookId)).availableCopies, 1);
+
+      // Cannot accept, cancel, or double-decline
+      assert.strictEqual((await apiRequest("POST", `/exchanges/${exId}/decline`, null, { token: aliceToken })).status, 409);
       assert.strictEqual((await apiRequest("POST", `/exchanges/${exId}/accept`, null, { token: aliceToken })).status, 409);
+      assert.strictEqual((await apiRequest("POST", `/exchanges/${exId}/cancel`, null, { token: bobToken })).status, 409);
+    });
+
+    await test("Peer lending cancel flow: requested (requester only) and accepted (restores copy)", async () => {
+      const peerRes = await apiRequest("POST", "/books/peer", { title: `Cancel Book ${ts}`, author: "C", totalCopies: 1 }, { token: aliceToken });
+      const peerBookId = peerRes.body.book._id;
+
+      // 1. Requester cancels requested
+      const r1 = await apiRequest("POST", "/exchanges", { bookId: peerBookId }, { token: bobToken });
+      const ex1 = r1.body.exchange._id;
+      // Owner cannot cancel requested (must decline)
+      assert.strictEqual((await apiRequest("POST", `/exchanges/${ex1}/cancel`, null, { token: aliceToken })).status, 403);
+      const c1 = await apiRequest("POST", `/exchanges/${ex1}/cancel`, null, { token: bobToken });
+      assert.strictEqual(c1.status, 200);
+      assert.strictEqual(c1.body.exchange.status, "cancelled");
+      assert.strictEqual((await Book.findById(peerBookId)).availableCopies, 1);
+
+      // 2. Owner cancels accepted -> restores copy
+      const r2 = await apiRequest("POST", "/exchanges", { bookId: peerBookId }, { token: bobToken });
+      const ex2 = r2.body.exchange._id;
+      await apiRequest("POST", `/exchanges/${ex2}/accept`, null, { token: aliceToken });
+      assert.strictEqual((await Book.findById(peerBookId)).availableCopies, 0);
+
+      const c2 = await apiRequest("POST", `/exchanges/${ex2}/cancel`, null, { token: aliceToken });
+      assert.strictEqual(c2.status, 200);
+      assert.strictEqual(c2.body.exchange.status, "cancelled");
+      assert.strictEqual(c2.body.availableCopies, 1);
+
+      // Cannot accept or re-cancel after cancelled
+      assert.strictEqual((await apiRequest("POST", `/exchanges/${ex2}/accept`, null, { token: aliceToken })).status, 409);
+      assert.strictEqual((await apiRequest("POST", `/exchanges/${ex2}/cancel`, null, { token: bobToken })).status, 409);
+    });
+
+    await test("Peer lending blocks wrong-user attempts across every endpoint", async () => {
+      const peerRes = await apiRequest("POST", "/books/peer", { title: `Authz Book ${ts}`, author: "Z", totalCopies: 1 }, { token: aliceToken });
+      const peerBookId = peerRes.body.book._id;
+      const reqRes = await apiRequest("POST", "/exchanges", { bookId: peerBookId }, { token: bobToken });
+      const exId = reqRes.body.exchange._id;
+
+      // Requester Bob cannot accept or decline
+      assert.strictEqual((await apiRequest("POST", `/exchanges/${exId}/accept`, null, { token: bobToken })).status, 403);
+      assert.strictEqual((await apiRequest("POST", `/exchanges/${exId}/decline`, null, { token: bobToken })).status, 403);
+
+      // Stranger Charlie cannot view, accept, decline, handover, return, cancel, or report lost
+      assert.strictEqual((await apiRequest("GET", `/exchanges/${exId}`, null, { token: charlieToken })).status, 403);
+      assert.strictEqual((await apiRequest("POST", `/exchanges/${exId}/accept`, null, { token: charlieToken })).status, 403);
+      assert.strictEqual((await apiRequest("POST", `/exchanges/${exId}/decline`, null, { token: charlieToken })).status, 403);
+      assert.strictEqual((await apiRequest("POST", `/exchanges/${exId}/cancel`, null, { token: charlieToken })).status, 403);
+
+      await apiRequest("POST", `/exchanges/${exId}/accept`, null, { token: aliceToken });
+      assert.strictEqual((await apiRequest("POST", `/exchanges/${exId}/handover`, null, { token: charlieToken })).status, 403);
+      await apiRequest("POST", `/exchanges/${exId}/handover`, null, { token: aliceToken });
+      await apiRequest("POST", `/exchanges/${exId}/handover`, null, { token: bobToken });
+      assert.strictEqual((await apiRequest("POST", `/exchanges/${exId}/return`, null, { token: charlieToken })).status, 403);
+      assert.strictEqual((await apiRequest("POST", `/exchanges/${exId}/lost`, null, { token: charlieToken })).status, 403);
+    });
+
+    await test("Peer lending lost-book report is terminal and does not restore inventory", async () => {
+      const peerRes = await apiRequest("POST", "/books/peer", { title: `Lost Book ${ts}`, author: "L", totalCopies: 1 }, { token: aliceToken });
+      const peerBookId = peerRes.body.book._id;
+      const reqRes = await apiRequest("POST", "/exchanges", { bookId: peerBookId }, { token: bobToken });
+      const exId = reqRes.body.exchange._id;
+      await apiRequest("POST", `/exchanges/${exId}/accept`, null, { token: aliceToken });
+      await apiRequest("POST", `/exchanges/${exId}/handover`, null, { token: aliceToken });
+      await apiRequest("POST", `/exchanges/${exId}/handover`, null, { token: bobToken });
+
+      const lostRes = await apiRequest("POST", `/exchanges/${exId}/lost`, { notes: "Left on bus" }, { token: bobToken });
+      assert.strictEqual(lostRes.status, 200);
+      assert.strictEqual(lostRes.body.exchange.status, "lost");
+      assert.strictEqual((await Book.findById(peerBookId)).availableCopies, 0);
+
+      // Terminal: cannot return or report lost again
+      assert.strictEqual((await apiRequest("POST", `/exchanges/${exId}/return`, null, { token: aliceToken })).status, 409);
+      assert.strictEqual((await apiRequest("POST", `/exchanges/${exId}/lost`, null, { token: aliceToken })).status, 409);
     });
 
     await test("Concurrent accept of two requests for 1-copy peer book: 1 wins (200), 1 gets 409", async () => {
@@ -571,19 +759,6 @@ async function runAllTests() {
       assert.strictEqual([a1, a2].filter(r => r.status === 200).length, 1);
       assert.strictEqual([a1, a2].filter(r => r.status === 409).length, 1);
       assert.strictEqual((await Book.findById(peerBookId)).availableCopies, 0);
-
-      // Cancelling the accepted exchange restores copy back to 1
-      const winner = [a1, a2].find(r => r.status === 200);
-      const loser = winner === a1 ? exCharlie.body.exchange._id : exBob.body.exchange._id;
-      const cancelAccepted = await apiRequest("POST", `/exchanges/${winner.body.exchange._id}/cancel`, null, { token: aliceToken });
-      assert.strictEqual(cancelAccepted.status, 200);
-      assert.strictEqual(cancelAccepted.body.availableCopies, 1);
-
-      // Declining the remaining requested exchange succeeds & leaves availableCopies at 1
-      const declined = await apiRequest("POST", `/exchanges/${loser}/decline`, null, { token: aliceToken });
-      assert.strictEqual(declined.status, 200);
-      assert.strictEqual(declined.body.exchange.status, "declined");
-      assert.strictEqual((await Book.findById(peerBookId)).availableCopies, 1);
     });
 
     await test("Exchange return rolls back to handed_over on standalone MongoDB when Book update fails", async () => {
@@ -598,6 +773,7 @@ async function runAllTests() {
       const exId = ex.body.exchange._id;
       await apiRequest("POST", `/exchanges/${exId}/accept`, null, { token: aliceToken });
       await apiRequest("POST", `/exchanges/${exId}/handover`, null, { token: aliceToken });
+      await apiRequest("POST", `/exchanges/${exId}/handover`, null, { token: bobToken });
 
       const original = Book.findOneAndUpdate;
       Book.findOneAndUpdate = () => Promise.reject(new Error("Simulated exchange Book update failure"));

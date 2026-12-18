@@ -5,6 +5,7 @@ const Reservation = require("../models/Reservation");
 const { authenticate } = require("../middleware/auth");
 const { writeRateLimiter } = require("../middleware/rateLimit");
 const { isValidObjectId } = require("../utils/validation");
+const { releaseExpiredHolds, promoteNextReservation } = require("../utils/reservations");
 
 const router = express.Router();
 
@@ -76,9 +77,10 @@ router.post("/reservations", authenticate, writeRateLimiter, async (req, res, ne
   }
 });
 
-// GET /my-reservations - List current user's reservations
+// GET /my-reservations - List current user's reservations (expires stale holds lazily)
 router.get("/my-reservations", authenticate, async (req, res, next) => {
   try {
+    await releaseExpiredHolds();
     const reservations = await Reservation.find({ userId: req.user._id })
       .sort({ createdAt: -1 })
       .lean();
@@ -97,34 +99,41 @@ async function cancelReservationHandler(req, res, next) {
     }
 
     const isAdmin = req.user.role === "admin";
-    const filter = isAdmin
-      ? { _id: id, status: { $in: ["pending", "notified"] } }
-      : { _id: id, userId: req.user._id, status: { $in: ["pending", "notified"] } };
+    const snapshot = await Reservation.findById(id).lean();
+    if (!snapshot) {
+      return res.status(404).json({ success: false, message: "Reservation not found." });
+    }
+    if (!isAdmin && String(snapshot.userId) !== req.user.id) {
+      return res.status(403).json({ success: false, message: "Not authorized to cancel this reservation." });
+    }
+    if (snapshot.status !== "pending" && snapshot.status !== "notified") {
+      return res.status(409).json({
+        success: false,
+        message: `Cannot cancel reservation in status '${snapshot.status}'.`
+      });
+    }
 
     const updated = await Reservation.findOneAndUpdate(
-      filter,
+      { _id: id, status: snapshot.status },
       { $set: { status: "cancelled", cancelledAt: new Date() } },
       { new: true }
     ).lean();
 
     if (!updated) {
-      const existing = await Reservation.findById(id).lean();
-      if (!existing) {
-        return res.status(404).json({ success: false, message: "Reservation not found." });
-      }
-      if (!isAdmin && String(existing.userId) !== req.user.id) {
-        return res.status(403).json({ success: false, message: "Not authorized to cancel this reservation." });
-      }
-      return res.status(409).json({
-        success: false,
-        message: `Cannot cancel reservation in status '${existing.status}'.`
-      });
+      return res.status(409).json({ success: false, message: "Reservation state changed concurrently." });
+    }
+
+    // If a notified holder cancelled their hold, promote the next pending reservation
+    let nextReservation = null;
+    if (snapshot.status === "notified") {
+      nextReservation = await promoteNextReservation(snapshot.bookId);
     }
 
     return res.json({
       success: true,
       message: "Reservation cancelled.",
-      reservation: updated
+      reservation: updated,
+      nextReservation
     });
   } catch (err) {
     next(err);

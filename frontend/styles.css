@@ -845,6 +845,8 @@ body.dashboard-layout {
 .badge-pending { background: #fef3c7; color: #92400e; }
 .badge-notified { background: #dcfce7; color: #166534; }
 .badge-fulfilled { background: #e2e8f0; color: #475569; }
+.badge-expired { background: #f1f5f9; color: #64748b; }
+.badge-lost { background: #fee2e2; color: #7f1d1d; }
 
 .fine-tag {
   font-size: 12px;

@@ -12,6 +12,7 @@ const { authenticate, requireRole } = require("../middleware/auth");
 const { writeRateLimiter } = require("../middleware/rateLimit");
 const { ApiError, isValidObjectId, parsePagination, computeLateDays } = require("../utils/validation");
 const { runInTransaction } = require("../utils/transactions");
+const { releaseExpiredHolds, promoteNextReservation } = require("../utils/reservations");
 
 const router = express.Router();
 
@@ -95,9 +96,28 @@ router.post("/borrow/:bookId", authenticate, writeRateLimiter, async (req, res, 
         );
       }
 
-      // Atomic decrement ONLY for library books with stock > 0
+      // Expire any stale reservation holds on this book before checking copy availability
+      await releaseExpiredHolds(bookId, sessionOpts);
+
+      // Protect copies held for other users' unexpired "notified" reservations
+      const [userNotifiedHold, otherActiveHolds] = await Promise.all([
+        Reservation.findOne(
+          { userId: req.user._id, bookId, status: "notified", holdExpiresAt: { $gt: now } },
+          { _id: 1 },
+          sessionOpts
+        ).lean(),
+        Reservation.countDocuments({
+          bookId,
+          userId: { $ne: req.user._id },
+          status: "notified",
+          holdExpiresAt: { $gt: now }
+        }).session(session || null)
+      ]);
+
+      // Non-holders can only borrow if unheld copies remain (`availableCopies > otherActiveHolds`)
+      const minCopiesNeeded = userNotifiedHold ? 0 : otherActiveHolds;
       const book = await Book.findOneAndUpdate(
-        { _id: bookId, bookType: "library", availableCopies: { $gt: 0 } },
+        { _id: bookId, bookType: "library", availableCopies: { $gt: minCopiesNeeded } },
         { $inc: { availableCopies: -1 } },
         { new: true, ...sessionOpts }
       );
@@ -108,7 +128,16 @@ router.post("/borrow/:bookId", authenticate, writeRateLimiter, async (req, res, 
           throw new ApiError(404, "Book not found.");
         }
         if (existingBook.bookType === "peer") {
-          throw new ApiError(400, "This is a peer-owned book. Use POST /exchanges to request an exchange.");
+          throw new ApiError(400, "This is a peer-owned book. Use POST /exchanges to request peer lending.");
+        }
+        if (existingBook.availableCopies > 0 && otherActiveHolds > 0) {
+          const earliest = await Reservation.findOne(
+            { bookId, userId: { $ne: req.user._id }, status: "notified", holdExpiresAt: { $gt: now } },
+            { holdExpiresAt: 1 },
+            sessionOpts
+          ).sort({ holdExpiresAt: 1 }).lean();
+          const until = earliest?.holdExpiresAt ? earliest.holdExpiresAt.toISOString() : "hold expiry";
+          throw new ApiError(409, `Available copy is currently held for a reserved user until ${until}.`);
         }
         throw new ApiError(409, "Sorry, this book is currently out of stock. You can place a reservation instead.");
       }
@@ -369,12 +398,9 @@ router.post("/return/:borrowId", authenticate, writeRateLimiter, async (req, res
         throw bookErr;
       }
 
-      // Promote oldest pending reservation to "notified" (best-effort after return succeeds)
-      const nextReservation = await Reservation.findOneAndUpdate(
-        { bookId: borrow.bookId, status: "pending" },
-        { $set: { status: "notified", notifiedAt: new Date() } },
-        { new: true, sort: { createdAt: 1 }, ...sessionOpts }
-      ).lean();
+      // Expire stale holds, then promote oldest pending reservation with a protected hold window
+      await releaseExpiredHolds(borrow.bookId, sessionOpts);
+      const nextReservation = await promoteNextReservation(borrow.bookId, sessionOpts);
 
       return { borrow, updatedBook, nextReservation };
     });
