@@ -1,180 +1,142 @@
-# 📚 LibShare - Library Management & Book Sharing Platform
+# 📚 LibShare - Library Management & Peer Exchange Platform
 
-LibShare is a full-stack library management and book sharing platform built with **Node.js, Express, MongoDB, and modern Vanilla Web Technologies**. It provides robust role-based access control, book catalog browsing, inventory tracking, and concurrency-hardened loan and return operations.
+LibShare is a full-stack library management and peer-to-peer book sharing platform built with **Node.js, Express 5, MongoDB/Mongoose, and Vanilla Web Technologies**. It supports library loans (with borrow limits, renewals, overdue fines, and reservations), peer-owned book exchanges with an atomic state machine, hardened DB-verified JWT auth, strict CSP, Docker, and GitHub Actions CI.
 
 ---
 
-## 🏗️ System Architecture
+## 🏗️ Project Structure
 
-```mermaid
-flowchart TD
-    subgraph Client ["Client (Frontend)"]
-        UI_Login["login.html / register.html\n(Auth Gateway)"]
-        UI_Dash["dashboard.html\n(Catalog, Loans, Pagination)"]
-    end
-
-    subgraph Server ["Express.js Backend (Port 5000)"]
-        CORS["CORS Middleware\n(Production Origin Whitelist)"]
-        Parser["JSON Body Parser & Validation"]
-        Auth["JWT Auth Middleware\n(Bearer / Token Header)"]
-        
-        subgraph Routes ["API Endpoints"]
-            R_Auth["/register & /login"]
-            R_Books["GET /books (Paginated) & POST /books"]
-            R_Borrow["POST /borrow/:id (Atomic Decrement)"]
-            R_Return["POST /return/:id (Atomic State Transition)"]
-            R_Loans["GET /my-borrows"]
-        end
-
-        ErrHandler["Centralized Error Middleware\n(Global 400/404/500 JSON)"]
-    end
-
-    subgraph Database ["MongoDB (Database: libshare_final)"]
-        Coll_Users[("Users Collection\nUnique Email Index")]
-        Coll_Books[("Books Collection\nAtomic $inc Inventory")]
-        Coll_Borrows[("Borrows Collection\nPartial Unique Index on Active Loans")]
-    end
-
-    Client --> CORS --> Parser
-    Parser --> Auth --> Routes
-    Routes --> Coll_Users
-    Routes --> Coll_Books
-    Routes --> Coll_Borrows
-    Routes --> ErrHandler
-    ErrHandler --> Client
+```text
+libshare/
+├── .github/workflows/ci.yml      # GitHub Actions CI (MongoDB 7 service, CSP check, tests)
+├── Dockerfile                    # Multi-stage production container (non-root user + healthcheck)
+├── docker-compose.yml            # App + MongoDB 7 stack
+├── backend/
+│   ├── .env.example              # Environment variable template
+│   ├── server.js                 # Entry point & graceful shutdown
+│   ├── scripts/seedAdmin.js      # Safe CLI admin creation (`npm run seed:admin`)
+│   ├── src/
+│   │   ├── app.js                # Express app (strict CSP, CORS, rate limits, Swagger, static UI)
+│   │   ├── config/               # env.js (dotenv + prod JWT guard), db.js
+│   │   ├── models/               # User, Book, Borrow, ExchangeRequest, Reservation
+│   │   ├── middleware/           # DB-backed Bearer auth, role guard, rate limiters, error handler
+│   │   ├── routes/               # health, auth, books, borrows, exchanges, reservations
+│   │   ├── utils/                # validation helpers, transaction wrapper
+│   │   └── docs/openapi.js       # OpenAPI 3.0 spec
+│   └── tests/api.test.js         # Isolated automated API suite (`libshare_test`)
+├── frontend/
+│   ├── styles.css                # Shared stylesheet
+│   ├── config.js                 # Dynamic API base URL resolver
+│   ├── api.js                    # Shared fetch helper (Bearer auth, toast, escaping)
+│   ├── js/                       # External scripts (zero inline scripts / handlers)
+│   │   ├── index.js
+│   │   ├── login.js
+│   │   ├── register.js
+│   │   └── dashboard.js
+│   ├── index.html
+│   ├── login.html
+│   ├── register.html
+│   └── dashboard.html
+└── books.json                    # Initial catalog seed data
 ```
 
 ---
 
-## 🛡️ Concurrency & Edge-Case Protection
+## 🔄 Peer Exchange State Machine
 
-LibShare solves classic database race conditions using database-level atomic operations and compound partial indexes:
+Books have `bookType: "library" | "peer"` and `ownerId` (`null` for library books, user ID for peer-owned books).
 
-| Scenario / Edge Case | Problem in Naive Systems | LibShare Concurrency Solution |
-| :--- | :--- | :--- |
-| **Two Users Borrow Last Remaining Copy (1 left)** | Both read `availableCopies = 1`, pass check, and both decrement, creating negative inventory or phantom loans. | **Atomic `findOneAndUpdate`**: `{ _id: bookId, availableCopies: { $gt: 0 } }, { $inc: { availableCopies: -1 } }`. MongoDB guarantees atomic row execution—exactly 1 user succeeds; the other is rejected with `400 Out of Stock`. |
-| **Same User Simultaneous Multi-Clicks** | A student rapidly double-clicks "Borrow", creating 2 duplicate loan records. | **Database Partial Unique Index**: `{ userId: 1, bookId: 1 }` where `{ returned: false }`. Even if simultaneous requests arrive at the exact same millisecond, MongoDB rejects the duplicate insert, triggers a rollback, and returns a clean error. |
-| **Double-Return Attempt** | Returning an already returned loan (consecutively or concurrently) increments `availableCopies` multiple times, inflating inventory. | **Atomic State Transition**: `Borrow.findOneAndUpdate({ _id: id, returned: false }, { $set: { returned: true } })`. Only one transition succeeds; subsequent attempts return `400 Already returned` and copy count is never touched. |
-| **Borrow → Return → Borrow Lifecycle** | User borrows a book, returns it, and borrows it again later. | The partial unique index only applies to active loans (`returned: false`). Once returned, the user can borrow the title again, with all previous history intact. |
-| **Search ReDoS & Special Character Crash** | Searching with regex special characters like `(`, `[`, `*`, `\` crashes MongoDB regex parser with a 500. | Safe regex escaping utility sanitizes search queries before querying `title`, `author`, and `location`. |
+- `requested` → `accepted` *(owner only; atomically reserves 1 copy)*
+- `requested` → `declined` *(owner only)*
+- `requested` → `cancelled` *(requester only)*
+- `accepted` → `handed_over` *(owner only; sets `dueDate`)*
+- `accepted` → `cancelled` *(owner or requester; atomically restores 1 copy)*
+- `handed_over` → `returned` *(owner or requester; atomically restores 1 copy)*
+- Terminal states: `returned`, `declined`, `cancelled`
 
----
-
-## 📸 Screenshots & Visual Walkthrough
-
-### 1. User Authentication & Login
-Clean sign-in interface with inline validation, Enter-key submission, and session preservation.
-![Login Page](screenshots/01_login_page.png)
-
-### 2. Available Books Catalog & Pagination
-Browse catalog items with title, author, shelf location, availability pills, and pagination controls.
-![Catalog & Pagination](screenshots/02_dashboard_catalog.png)
-
-### 3. Real-Time Search & Shelf Filtering
-Filter books dynamically across Title, Author, or Shelf Location with instant clear controls.
-![Search & Filtering](screenshots/03_search_filtering.png)
-
-### 4. Active Loans & One-Click Return
-Track due dates (+7 days), overdue indicators, and return borrowed books with instant inventory restoration.
-![Borrow and Return](screenshots/04_borrow_and_return.png)
-
-### 5. Role-Based Admin Management
-Admins can register new titles with title, author, total copies, and shelf locations.
-![Admin Add Book](screenshots/05_admin_add_book.png)
-
----
-
-## ⚙️ Automated Test Suite
-
-LibShare includes a comprehensive automated test suite built with Node.js native testing and assertion libraries (zero external test dependencies required).
-
-### Running Tests
-
-```bash
-cd backend
-npm test
-```
-
-### Test Coverage Summary (15/15 Passed)
-
-- **Input Validation**:
-  - `• Registration rejects invalid email format`
-  - `• Registration rejects short password (< 4 chars)`
-  - `• Registration successfully creates student account`
-  - `• Registration rejects duplicate email`
-  - `• Login with wrong password returns 400 Bad Request`
-  - `• Login with correct credentials returns 200 OK and JWT`
-- **Catalog & Pagination**:
-  - `• GET /books returns paginated structure with metadata`
-  - `• GET /books search handles regex special characters safely`
-- **Concurrency & Race Conditions**:
-  - `• Multi-user concurrent borrow on last copy (exactly 1 succeeds, copies = 0)`
-  - `• Same-user simultaneous borrow (duplicate concurrent loan rejected)`
-  - `• Double-return test (prevents duplicate copy inflation)`
-  - `• Borrow → Return → Borrow lifecycle verification`
-- **Error Handling & Middleware**:
-  - `• 404 handler returns structured JSON on non-existent route`
-  - `• Borrow with invalid ObjectId format returns 400 Bad Request`
-  - `• Return with invalid ObjectId format returns 400 Bad Request`
+All transitions use atomic conditional `findOneAndUpdate` calls with explicit standalone-MongoDB rollback on book update failures (and true ACID transactions when running on a replica set / Atlas).
 
 ---
 
 ## 📡 API Reference
 
-### Authentication Endpoints
+Interactive Swagger UI: **`http://localhost:5000/api-docs`** (raw spec: `/api-docs.json`).
 
-| Method | Endpoint | Description | Auth Required |
+### System & Auth
+| Method | Endpoint | Auth | Description |
 | :--- | :--- | :--- | :--- |
-| `POST` | `/register` | Register student or admin account | No |
-| `POST` | `/login` | Authenticate user and receive JWT | No |
+| `GET` | `/health` | No | Server uptime and MongoDB readiness |
+| `POST` | `/register` | No | Register a student account (`201`, duplicate `409`) |
+| `POST` | `/login` | No | Sign in and receive JWT (`200`, invalid `401`) |
+| `GET` | `/me` | Bearer | DB-verified profile + active loan & fine summary |
 
-### Book Catalog Endpoints
-
-| Method | Endpoint | Query / Body Params | Auth Required | Description |
-| :--- | :--- | :--- | :--- | :--- |
-| `GET` | `/books` | `page`, `limit`, `search` | No | Returns paginated catalog list |
-| `POST` | `/books` | `title`, `author`, `totalCopies`, `location` | Yes (Admin) | Add a new book to catalog |
-
-### Borrowing & Return Endpoints
-
-| Method | Endpoint | Description | Auth Required |
+### Books
+| Method | Endpoint | Auth | Description |
 | :--- | :--- | :--- | :--- |
-| `POST` | `/borrow/:id` | Borrow book copy (Atomic decrement) | Yes (Student / Admin) |
-| `POST` | `/return/:id` | Return book copy (Atomic increment) | Yes (Student / Admin) |
-| `GET` | `/my-borrows` | List current user loan history | Yes (Student / Admin) |
+| `GET` | `/books` | No | Paginated catalog (`?search=&type=library\|peer&page=&limit=`) |
+| `GET` | `/books/mine` | Bearer | Current user's peer-listed books |
+| `GET` | `/books/:id` | No | Single book details |
+| `POST` | `/books` | Admin | Add library-owned book |
+| `POST` | `/books/peer` | Bearer | List a peer-owned book for exchange |
+| `PATCH` | `/books/:id` | Admin / Owner | Single atomic conditional update (stock-race safe) |
+| `DELETE` | `/books/:id` | Admin / Owner | Delete book (blocked with `409` if active loans/exchanges exist) |
+
+### Library Loans & Reservations
+| Method | Endpoint | Auth | Description |
+| :--- | :--- | :--- | :--- |
+| `POST` | `/borrow/:bookId` | Bearer | Borrow library copy (borrow limit, overdue & unpaid fine checks) |
+| `POST` | `/borrow/:borrowId/renew` | Owner | Renew active non-overdue loan (`+7d`, max renewals, no pending reservation) |
+| `POST` | `/return/:borrowId` | Owner / Admin | Return atomically with standalone rollback, fines & reservation notification |
+| `GET` | `/my-borrows` | Bearer | Current user's loans with live overdue/fine fields |
+| `GET` | `/admin/borrows` | Admin | All loans (`?status=active\|overdue\|unpaid\|returned`) |
+| `POST` | `/admin/borrows/:borrowId/pay-fine` | Admin | Mark overdue fine paid |
+| `POST` | `/reservations` | Bearer | Reserve an out-of-stock library book |
+| `GET` | `/my-reservations` | Bearer | Current user's reservations |
+| `POST` | `/reservations/:id/cancel` | Owner / Admin | Cancel reservation (`DELETE /reservations/:id` also supported) |
+
+### Peer Exchanges
+| Method | Endpoint | Auth | Description |
+| :--- | :--- | :--- | :--- |
+| `POST` | `/exchanges` | Bearer | Create exchange request (`-> requested`) |
+| `GET` | `/exchanges` | Bearer | List user's exchanges (`?role=owner\|requester&status=`) |
+| `GET` | `/exchanges/:id` | Participant / Admin | Single exchange request |
+| `POST` | `/exchanges/:id/accept` | Owner | `requested -> accepted` (atomic copy reserve) |
+| `POST` | `/exchanges/:id/decline` | Owner | `requested -> declined` |
+| `POST` | `/exchanges/:id/handover` | Owner | `accepted -> handed_over` |
+| `POST` | `/exchanges/:id/return` | Participant | `handed_over -> returned` (atomic copy restore + rollback) |
+| `POST` | `/exchanges/:id/cancel` | Participant | Cancel `requested` (requester) or `accepted` (either; restores copy) |
 
 ---
 
-## 🚀 Setup & Local Execution
+## 🔒 Security Highlights
 
-### Prerequisites
-- **Node.js** (v18+ or v24+ recommended)
-- **MongoDB** running locally on `mongodb://127.0.0.1:27017`
+- **Strict CSP:** `script-src 'self'` and `script-src-attr 'none'` (all frontend scripts live in `frontend/js/` with zero inline handlers). Relaxed CSP is scoped exclusively to `/api-docs`.
+- **DB-verified JWT auth:** Tokens only carry the user ID; every authenticated request verifies user existence and current `role` against MongoDB.
+- **Layered rate limiting:** `apiRateLimiter` (global), `writeRateLimiter` (mutations), and `authRateLimiter` (`/register`, `/login`).
+- **Fail-fast config:** Production startup refuses to run without `JWT_SECRET`.
 
-### 1. Start the Backend Server
+---
 
+## 🚀 Local & Docker Setup
+
+### Local
 ```bash
 cd backend
+cp .env.example .env
 npm install
-npm start
+npm start          # or `npm run dev`
+npm run seed:admin # creates admin using ADMIN_EMAIL / ADMIN_PASSWORD
 ```
-*The server will start on port `5000` and automatically seed initial books from `books.json` if the database is empty.*
 
-### 2. Open the Frontend
-
-Simply open any of the following HTML files in your browser:
-- Open `frontend/login.html` to log in or register.
-- Open `frontend/index.html` for automatic auth-based routing.
-- Open `frontend/dashboard.html` to view the library dashboard.
-
-### 3. Environment Variables (Optional)
-
-Configure custom ports or database connection strings via environment variables:
-
-```env
-PORT=5000
-MONGO_URI=mongodb://127.0.0.1:27017/libshare_final
-JWT_SECRET=libshare_secret
-NODE_ENV=production
-ALLOWED_ORIGINS=http://localhost:3000,http://localhost:5000
+### Docker Compose
+```bash
+JWT_SECRET=$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))") docker compose up --build
 ```
+Access the app at **`http://localhost:5000`** and Swagger UI at **`http://localhost:5000/api-docs`**.
+
+### Automated Tests
+```bash
+cd backend
+npm test
+```
+Runs against an isolated `libshare_test` database covering auth/DB role revocation, strict CSP headers, atomic `PATCH /books/:id` under concurrency, standalone MongoDB return rollback fault injection, borrow limits (including concurrent boundary), renewals, fines, reservations, full peer exchange state machine & concurrent accepts, and error handling.
